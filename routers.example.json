@@ -1,0 +1,9 @@
+[
+  {
+    "id": "1",
+    "name": "Core-Router-1",
+    "baseUrl": "https://10.0.0.1",
+    "user": "nettriage",
+    "pass": "replace-with-mikrotik-password"
+  }
+]

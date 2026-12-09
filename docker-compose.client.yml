@@ -1,0 +1,10 @@
+services:
+  nettriage-agent:
+    image: ghcr.io/nettriage/agent:latest
+    container_name: nettriage-agent
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./routers.json:/app/routers.json:ro
