@@ -4,6 +4,7 @@ import WebSocket from "ws";
 import {
   analyzeMikroTikSnapshot,
   fetchMikroTikSnapshot,
+  parseMikroTikTarget,
   runMikroTikPing,
   selectMikroTikTargetIp,
 } from "./src/mikrotik.js";
@@ -71,23 +72,59 @@ function loadRoutersConfig(configPath) {
         ? String(entry.id).trim()
         : "";
     const name = typeof entry.name === "string" ? entry.name.trim() : "";
-    const baseUrl =
+    const rawProtocol =
+      typeof entry.protocol === "string"
+        ? entry.protocol.trim().toLowerCase()
+        : "";
+    const protocol = rawProtocol === "apis" ? "api-ssl" : rawProtocol;
+
+    let baseUrl =
       typeof entry.baseUrl === "string"
         ? entry.baseUrl.trim().replace(/\/+$/, "")
         : "";
+
+    if (!baseUrl && typeof entry.host === "string" && entry.host.trim()) {
+      const host = entry.host.trim();
+      const port =
+        entry.port !== undefined && entry.port !== null && String(entry.port).trim()
+          ? `:${String(entry.port).trim()}`
+          : "";
+      baseUrl = `${host}${port}`;
+    }
+
     const user = typeof entry.user === "string" ? entry.user.trim() : "";
     const pass = typeof entry.pass === "string" ? entry.pass : "";
+    const tlsInsecure = Boolean(entry.tlsInsecure);
 
     const missing = [];
     if (!id) missing.push("id");
     if (!name) missing.push("name");
-    if (!baseUrl) missing.push("baseUrl");
+    if (!baseUrl) missing.push("baseUrl (or host)");
     if (!user) missing.push("user");
     if (!pass) missing.push("pass");
 
     if (missing.length > 0) {
       console.error(
         `[agent] Invalid router entry at index ${i}: missing required field(s): ${missing.join(", ")}.`
+      );
+      process.exit(1);
+    }
+
+    if (protocol && !["rest", "api", "api-ssl"].includes(protocol)) {
+      console.error(
+        `[agent] Invalid router entry at index ${i}: unsupported protocol "${entry.protocol}". Expected "rest", "api", or "api-ssl".`
+      );
+      process.exit(1);
+    }
+
+    const parsedTarget = parseMikroTikTarget({
+      MIKROTIK_BASE_URL: baseUrl,
+      MIKROTIK_PROTOCOL: protocol,
+      MIKROTIK_TLS_INSECURE: tlsInsecure,
+    });
+    if (!parsedTarget) {
+      console.error(
+        `[agent] Invalid router entry at index ${i}: unable to parse baseUrl "${baseUrl}".`
       );
       process.exit(1);
     }
@@ -100,7 +137,15 @@ function loadRoutersConfig(configPath) {
     }
     seenIds.add(id);
 
-    routers.push({ id, name, baseUrl, user, pass });
+    routers.push({
+      id,
+      name,
+      baseUrl,
+      protocol: parsedTarget.protocol,
+      tlsInsecure,
+      user,
+      pass,
+    });
   }
 
   return routers;
@@ -110,7 +155,7 @@ const ROUTERS = loadRoutersConfig(ROUTERS_CONFIG_PATH);
 const ROUTERS_BY_ID = new Map(ROUTERS.map((r) => [r.id, r]));
 
 console.log(
-  `[agent] Loaded ${ROUTERS.length} router(s) from ${path.resolve(ROUTERS_CONFIG_PATH)}: ${ROUTERS.map((r) => `${r.name} (id=${r.id})`).join(", ")}`
+  `[agent] Loaded ${ROUTERS.length} router(s) from ${path.resolve(ROUTERS_CONFIG_PATH)}: ${ROUTERS.map((r) => `${r.name} (id=${r.id}, protocol=${r.protocol})`).join(", ")}`
 );
 
 function toArray(list, single) {
@@ -123,6 +168,8 @@ function toArray(list, single) {
 function routerToEnv(router) {
   return {
     MIKROTIK_BASE_URL: router.baseUrl,
+    MIKROTIK_PROTOCOL: router.protocol,
+    MIKROTIK_TLS_INSECURE: router.tlsInsecure,
     MIKROTIK_USER: router.user,
     MIKROTIK_PASS: router.pass,
   };

@@ -1,5 +1,89 @@
+import { RouterOsApiClient } from "./routeros-api.js";
+
 const DEFAULT_TIMEOUT_MS = 4500;
 const PING_TIMEOUT_MS = 5000;
+
+function parseBoolFlag(value) {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+}
+
+/**
+ * Determine transport protocol and connection details from router env.
+ * Supports:
+ * - REST API (RouterOS v7): http://... or https://... (protocol="rest")
+ * - Binary API (RouterOS v6/v7): api://host[:8728] (protocol="api")
+ * - Binary API over TLS (RouterOS v6/v7): apis://host[:8729] or api-ssl://host[:8729] (protocol="api-ssl")
+ */
+export function parseMikroTikTarget(env) {
+  const rawBaseUrl = String(env.MIKROTIK_BASE_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  const explicitProtocol = String(env.MIKROTIK_PROTOCOL ?? "")
+    .trim()
+    .toLowerCase();
+  const tlsInsecure = parseBoolFlag(env.MIKROTIK_TLS_INSECURE);
+
+  if (!rawBaseUrl) {
+    return null;
+  }
+
+  let protocol = explicitProtocol;
+  let urlToParse = rawBaseUrl;
+
+  if (!protocol) {
+    if (/^api:\/\//i.test(rawBaseUrl)) {
+      protocol = "api";
+    } else if (/^(?:apis|api-ssl):\/\//i.test(rawBaseUrl)) {
+      protocol = "api-ssl";
+    } else {
+      protocol = "rest";
+    }
+  } else if (protocol === "apis") {
+    protocol = "api-ssl";
+  }
+
+  if (protocol === "api" || protocol === "api-ssl") {
+    const useTls = protocol === "api-ssl";
+    const defaultPort = useTls ? 8729 : 8728;
+
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(urlToParse)) {
+      // Replace custom scheme with http:// so WHATWG URL parses host & port cleanly
+      urlToParse = urlToParse.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "http://");
+    } else {
+      urlToParse = `http://${urlToParse}`;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(urlToParse);
+    } catch {
+      return null;
+    }
+
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (!host) {
+      return null;
+    }
+    const port = parsed.port ? Number(parsed.port) : defaultPort;
+
+    return {
+      protocol,
+      host,
+      port: Number.isFinite(port) && port > 0 ? port : defaultPort,
+      useTls,
+      tlsInsecure,
+    };
+  }
+
+  return {
+    protocol: "rest",
+    baseUrl: rawBaseUrl,
+  };
+}
 
 export function isValidIpv4(value) {
   const ip = String(value ?? "").trim();
@@ -90,17 +174,88 @@ async function fetchRestEndpoint(baseUrl, path, authHeader, timeoutMs) {
   }
 }
 
-export async function fetchMikroTikSnapshot(env, timeoutMs = DEFAULT_TIMEOUT_MS) {
-  const baseUrl = String(env.MIKROTIK_BASE_URL ?? "")
-    .trim()
-    .replace(/\/+$/, "");
+async function fetchMikroTikSnapshotViaBinaryApi(target, user, pass, timeoutMs) {
+  const client = new RouterOsApiClient({
+    host: target.host,
+    port: target.port,
+    useTls: target.useTls,
+    tlsInsecure: target.tlsInsecure,
+    timeoutMs,
+  });
 
-  if (!baseUrl) {
+  const commands = [
+    ["dhcp", ["/ip/dhcp-server/lease/print"]],
+    ["arp", ["/ip/arp/print"]],
+    ["ppp", ["/ppp/active/print"]],
+    ["log", ["/log/print"]],
+  ];
+
+  const results = {};
+  let successCount = 0;
+  let firstError = null;
+
+  try {
+    await client.connect();
+    await client.login(user, pass);
+
+    for (const [key, words] of commands) {
+      try {
+        const res = await client.command(words, timeoutMs);
+        results[key] = {
+          ok: true,
+          status: 200,
+          data: Array.isArray(res.rows) ? res.rows : [],
+          error: null,
+        };
+        successCount += 1;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        results[key] = { ok: false, status: 0, data: null, error: errMsg };
+        if (!firstError) {
+          firstError = errMsg;
+        }
+      }
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      status: "unreachable",
+      error: errMsg || "MikroTik RouterOS API connection failed",
+      results,
+    };
+  } finally {
+    client.close();
+  }
+
+  if (successCount === 0) {
+    return {
+      status: "unreachable",
+      error: firstError || "All MikroTik RouterOS API commands failed",
+      results,
+    };
+  }
+
+  return {
+    status: "ok",
+    error: null,
+    results,
+  };
+}
+
+export async function fetchMikroTikSnapshot(env, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const target = parseMikroTikTarget(env);
+  if (!target) {
     return null;
   }
 
   const user = String(env.MIKROTIK_USER ?? "");
   const pass = String(env.MIKROTIK_PASS ?? "");
+
+  if (target.protocol === "api" || target.protocol === "api-ssl") {
+    return fetchMikroTikSnapshotViaBinaryApi(target, user, pass, timeoutMs);
+  }
+
+  const { baseUrl } = target;
   const authHeader = `Basic ${btoa(`${user}:${pass}`)}`;
 
   const endpoints = [
@@ -254,7 +409,9 @@ export function analyzeMikroTikSnapshot(
     });
     const chosen =
       matches.find(
-        (m) => String(m.status ?? "").toLowerCase() === "reachable"
+        (m) =>
+          String(m.status ?? "").toLowerCase() === "reachable" ||
+          (!m.status && (m.complete === "true" || m.complete === true))
       ) ||
       matches[0] ||
       null;
@@ -371,16 +528,83 @@ export function selectMikroTikTargetIp(mikrotik, serviceIps = []) {
   return null;
 }
 
+function parsePingData(targetIp, data) {
+  if (!Array.isArray(data) || data.length === 0) {
+    return {
+      status: "unavailable",
+      ip: targetIp,
+      error: "Unexpected empty ping response",
+    };
+  }
+
+  const last = data[data.length - 1] || {};
+  const parsedSent = Number(last.sent);
+  const sent =
+    Number.isFinite(parsedSent) && parsedSent > 0 ? parsedSent : data.length;
+
+  const parsedReceived = Number(last.received);
+  const received = Number.isFinite(parsedReceived)
+    ? parsedReceived
+    : data.filter(
+        (item) =>
+          String(item?.status ?? "").toLowerCase() !== "timeout" &&
+          (Boolean(item?.time) || Number(item?.received) > 0)
+      ).length;
+
+  const parsedLoss = Number(last["packet-loss"]);
+  const lossPct = Number.isFinite(parsedLoss)
+    ? parsedLoss
+    : sent > 0
+      ? Math.round(((sent - received) / sent) * 100)
+      : 100;
+
+  const avgRtt = last["avg-rtt"] || (received > 0 ? last.time || null : null);
+
+  return {
+    status: "ok",
+    ip: targetIp,
+    sent,
+    received,
+    lossPct,
+    avgRtt,
+  };
+}
+
+async function runMikroTikPingViaBinaryApi(target, user, pass, targetIp, count, timeoutMs) {
+  const client = new RouterOsApiClient({
+    host: target.host,
+    port: target.port,
+    useTls: target.useTls,
+    tlsInsecure: target.tlsInsecure,
+    timeoutMs,
+  });
+
+  try {
+    await client.connect();
+    await client.login(user, pass);
+    const res = await client.command(
+      ["/ping", `=address=${targetIp}`, `=count=${String(count)}`],
+      timeoutMs
+    );
+    return parsePingData(targetIp, res.rows);
+  } catch (err) {
+    return {
+      status: "unavailable",
+      ip: targetIp,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    client.close();
+  }
+}
+
 export async function runMikroTikPing(
   env,
   targetIp,
   { count = "3", timeoutMs = PING_TIMEOUT_MS } = {}
 ) {
-  const baseUrl = String(env.MIKROTIK_BASE_URL ?? "")
-    .trim()
-    .replace(/\/+$/, "");
-
-  if (!baseUrl) {
+  const target = parseMikroTikTarget(env);
+  if (!target) {
     return null;
   }
 
@@ -394,6 +618,12 @@ export async function runMikroTikPing(
 
   const user = String(env.MIKROTIK_USER ?? "");
   const pass = String(env.MIKROTIK_PASS ?? "");
+
+  if (target.protocol === "api" || target.protocol === "api-ssl") {
+    return runMikroTikPingViaBinaryApi(target, user, pass, targetIp, count, timeoutMs);
+  }
+
+  const { baseUrl } = target;
   const authHeader = `Basic ${btoa(`${user}:${pass}`)}`;
 
   const controller = new AbortController();
@@ -425,45 +655,7 @@ export async function runMikroTikPing(
       };
     }
 
-    if (!Array.isArray(data) || data.length === 0) {
-      return {
-        status: "unavailable",
-        ip: targetIp,
-        error: "Unexpected empty ping response",
-      };
-    }
-
-    const last = data[data.length - 1] || {};
-    const parsedSent = Number(last.sent);
-    const sent =
-      Number.isFinite(parsedSent) && parsedSent > 0 ? parsedSent : data.length;
-
-    const parsedReceived = Number(last.received);
-    const received = Number.isFinite(parsedReceived)
-      ? parsedReceived
-      : data.filter(
-          (item) =>
-            String(item?.status ?? "").toLowerCase() !== "timeout" &&
-            (Boolean(item?.time) || Number(item?.received) > 0)
-        ).length;
-
-    const parsedLoss = Number(last["packet-loss"]);
-    const lossPct = Number.isFinite(parsedLoss)
-      ? parsedLoss
-      : sent > 0
-        ? Math.round(((sent - received) / sent) * 100)
-        : 100;
-
-    const avgRtt = last["avg-rtt"] || (received > 0 ? last.time || null : null);
-
-    return {
-      status: "ok",
-      ip: targetIp,
-      sent,
-      received,
-      lossPct,
-      avgRtt,
-    };
+    return parsePingData(targetIp, data);
   } catch (err) {
     const isAbort = err?.name === "AbortError";
     return {

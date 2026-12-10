@@ -1,16 +1,20 @@
 # NetTriage Agent
 
-Self-hosted, lightweight Docker agent for [NetTriage](https://nettriage.net) that runs inside your ISP management network and collects live subscriber diagnostics from MikroTik RouterOS v7 routers.
+Self-hosted, lightweight Docker agent for [NetTriage](https://nettriage.net) that runs inside your ISP management network and collects live subscriber diagnostics from MikroTik RouterOS **v6** and **v7** routers.
 
 ## What the Agent Does
 
-When NetTriage Cloud receives a support ticket event, it sends a targeted diagnostic request to the agent over an encrypted WebSocket tunnel. The agent queries the relevant MikroTik router via RouterOS v7 REST API:
+When NetTriage Cloud receives a support ticket event, it sends a targeted diagnostic request to the agent over an encrypted WebSocket tunnel. The agent queries the relevant MikroTik router via either:
+- **RouterOS v7 REST API** (`http://` / `https://`)
+- **RouterOS Binary API** (`api://` port `8728`, or `apis://` / `api-ssl://` port `8729` TLS) — works on **RouterOS v6** (both `< 6.43` and `>= 6.43`) as well as **RouterOS v7**.
 
-- `GET /rest/ip/dhcp-server/lease` — DHCP lease state (`bound`, IP, MAC, `last-seen`, `expires-after`)
-- `GET /rest/ip/arp` — ARP table status (`reachable` / `incomplete`, interface, IP, MAC)
-- `GET /rest/ppp/active` — Active PPPoE session (username, IP, uptime)
-- `GET /rest/log` — Recent log entries matching the subscriber
-- `POST /rest/ping` — 3-packet ICMP reachability check to the subscriber's IP
+Queries executed (read-only):
+
+- `GET /rest/ip/dhcp-server/lease` or `/ip/dhcp-server/lease/print` — DHCP lease state (`bound`, IP, MAC, `last-seen`, `expires-after`)
+- `GET /rest/ip/arp` or `/ip/arp/print` — ARP table status (`reachable` / `incomplete`, interface, IP, MAC)
+- `GET /rest/ppp/active` or `/ppp/active/print` — Active PPPoE session (username, IP, uptime)
+- `GET /rest/log` or `/log/print` — Recent log entries matching the subscriber
+- `POST /rest/ping` or `/ping` — 3-packet ICMP reachability check to the subscriber's IP
 
 The agent **never modifies** router configuration, queues, firewall rules, or interfaces.
 
@@ -22,14 +26,21 @@ The agent **never modifies** router configuration, queues, firewall rules, or in
 
 ## Required RouterOS Permissions
 
-Create a dedicated RouterOS v7 API user with minimal permissions — **`read`** (for DHCP/ARP/PPP/log queries), **`rest-api`** (or `api` / `web` depending on your RouterOS version), and **`test`** (required for `/rest/ping`):
+Create a dedicated RouterOS user with minimal permissions — **`read`** (for DHCP/ARP/PPP/log queries), **`test`** (required for ping), plus the API permission for your RouterOS version:
 
+**RouterOS v7 (REST API):**
 ```routeros
 /user group add name=nettriage policy=read,test,rest-api
 /user add name=nettriage group=nettriage password="STRONG_PASSWORD_HERE"
 ```
-
 > Ensure the `www-ssl` (HTTPS) or `www` service is enabled on your management interface and restricted to the host running the agent.
+
+**RouterOS v6 / v7 (Binary API):**
+```routeros
+/user group add name=nettriage policy=read,test,api
+/user add name=nettriage group=nettriage password="STRONG_PASSWORD_HERE"
+```
+> Ensure the `api-ssl` (port `8729`, recommended) or `api` (port `8728`) service is enabled under `/ip service` and restricted to the host running the agent.
 
 ## Quick Start (Docker Compose)
 
@@ -54,13 +65,26 @@ ROUTERS_CONFIG_PATH=./routers.json
 [
   {
     "id": "1",
-    "name": "Core-Router-1",
+    "name": "Core-Router-v7",
     "baseUrl": "https://10.0.0.1",
+    "user": "nettriage",
+    "pass": "STRONG_PASSWORD_HERE"
+  },
+  {
+    "id": "2",
+    "name": "Edge-Router-v6",
+    "baseUrl": "apis://10.0.0.2:8729",
+    "tlsInsecure": true,
     "user": "nettriage",
     "pass": "STRONG_PASSWORD_HERE"
   }
 ]
 ```
+
+> **RouterOS v6 / Binary API options:**
+> - Use `api://10.0.0.2` (default port `8728`) or `apis://10.0.0.2` / `api-ssl://10.0.0.2` (default port `8729`, TLS).
+> - Alternatively, set `"protocol": "api"` or `"protocol": "api-ssl"` with `"host"` and optional `"port"`.
+> - Set `"tlsInsecure": true` for `api-ssl` routers using self-signed certificates.
 
 4. Start the prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) from GHCR:
 

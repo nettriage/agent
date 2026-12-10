@@ -1,8 +1,16 @@
 [
   {
     "id": "1",
-    "name": "Core-Router-1",
+    "name": "Core-Router-v7",
     "baseUrl": "https://10.0.0.1",
+    "user": "nettriage",
+    "pass": "replace-with-mikrotik-password"
+  },
+  {
+    "id": "2",
+    "name": "Edge-Router-v6",
+    "baseUrl": "apis://10.0.0.2:8729",
+    "tlsInsecure": true,
     "user": "nettriage",
     "pass": "replace-with-mikrotik-password"
   }
